@@ -1,0 +1,308 @@
+"""
+documind_agent.py
+Prototype: docuMind - Enterprise Document Intelligence Agent (Enterprise Agents track)
+Single-file prototype including:
+- Document ingestion (file and OCR)
+- Preprocessing
+- Embeddings + FAISS vector store
+- Summarization (HF pipeline)
+- Question Answering (HF pipeline over retrieved context)
+- Agent workflow manager (task planner)
+- FastAPI endpoints for interaction
+"""
+
+import os
+import io
+import uuid
+from typing import List, Optional, Dict, Any
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from pydantic import BaseModel
+from starlette.responses import JSONResponse
+
+# NLP / ML imports
+import pytesseract        # pip install pytesseract
+from PIL import Image     # pip install pillow
+import textract           # pip install textract
+import re
+import numpy as np
+
+# Embeddings & vector store
+from sentence_transformers import SentenceTransformer  # pip install sentence-transformers
+import faiss                                           # pip install faiss-cpu (or faiss-gpu)
+
+# Transformers pipelines
+from transformers import pipeline                         # pip install transformers
+
+# ---------------------------
+# Configuration & Initialization
+# ---------------------------
+DATA_DIR = "documind_data"
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# Small models for prototype — replace with enterprise models as needed
+EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"           # sentence-transformers
+SUMMARIZATION_MODEL = "sshleifer/distilbart-cnn-12-6"
+QA_MODEL = "deepset/roberta-base-squad2"            # or "distilbert-base-uncased-distilled-squad"
+
+# Initialize models (load once)
+print("Loading embedding model...")
+embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+
+print("Loading vector index...")
+EMBEDDING_DIM = embedder.get_sentence_embedding_dimension()
+index = faiss.IndexFlatIP(EMBEDDING_DIM)  # inner-product; we'll normalize embeddings
+# simple in-memory mapping: vector_id -> metadata + text
+vector_metadata: Dict[int, Dict[str, Any]] = {}
+_next_vector_id = 0
+
+print("Loading summarization and QA pipelines...")
+summarizer = pipeline("summarization", model=SUMMARIZATION_MODEL, truncation=True)
+qa_pipeline = pipeline("question-answering", model=QA_MODEL, tokenizer=QA_MODEL)
+
+# ---------------------------
+# Utility Helpers
+# ---------------------------
+def normalize_text(text: str) -> str:
+    text = text.replace("\n", " ").strip()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+def read_text_from_file(file_path: str) -> str:
+    # try textract first (handles many formats), fallback to plain read
+    try:
+        text = textract.process(file_path).decode("utf-8", errors="ignore")
+        if text.strip():
+            return text
+    except Exception:
+        pass
+    # fallback: try open for txt
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+def run_ocr_on_image_bytes(image_bytes: bytes) -> str:
+    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    text = pytesseract.image_to_string(image)
+    return text
+
+def chunk_text(text: str, chunk_size: int = 800, overlap: int = 100) -> List[str]:
+    """Simple text chunker for long documents (chars)"""
+    text = normalize_text(text)
+    chunks = []
+    start = 0
+    L = len(text)
+    while start < L:
+        end = min(start + chunk_size, L)
+        chunk = text[start:end]
+        chunks.append(chunk)
+        start = max(end - overlap, end)
+    return chunks
+
+def embed_texts(texts: List[str]) -> np.ndarray:
+    embs = embedder.encode(texts, convert_to_numpy=True, show_progress_bar=False)
+    # normalize for cosine similarity with inner product
+    norms = np.linalg.norm(embs, axis=1, keepdims=True) + 1e-10
+    embs = embs / norms
+    return embs
+
+def add_vectors_to_index(embeddings: np.ndarray, metas: List[Dict[str, Any]]):
+    global _next_vector_id
+    n = embeddings.shape[0]
+    index.add(embeddings.astype('float32'))
+    # store metadata: map sequentially: id range prior_count..prior_count+n-1
+    start_id = _next_vector_id
+    for i in range(n):
+        vector_metadata[start_id + i] = metas[i]
+    _next_vector_id += n
+
+def semantic_search(query: str, top_k: int = 4) -> List[Dict[str, Any]]:
+    if index.ntotal == 0:
+        return []
+    q_emb = embed_texts([query])[0].astype('float32')
+    D, I = index.search(np.expand_dims(q_emb, axis=0), top_k)
+    results = []
+    for score, idx in zip(D[0], I[0]):
+        if idx < 0:
+            continue
+        meta = vector_metadata.get(int(idx), {})
+        results.append({"score": float(score), "id": int(idx), "meta": meta})
+    return results
+
+# ---------------------------
+# Agent / Workflow Manager (simplified)
+# ---------------------------
+class AgentTaskResult(BaseModel):
+    task_id: str
+    status: str
+    result: Dict[str, Any]
+
+class DocuMindAgent:
+    """
+    Simplified agent that can:
+    - ingest documents
+    - summarize documents
+    - answer questions by retrieving context then running QA model
+    - extract basic entities (placeholder)
+    """
+    def __init__(self):
+        pass
+
+    def ingest_document(self, filename: str, raw_text: str, source_type: str, metadata: Dict[str,Any]={}) -> Dict[str, Any]:
+        # chunk, embed, and add to index with metadata
+        chunks = chunk_text(raw_text, chunk_size=900, overlap=150)
+        metas = []
+        for ch in chunks:
+            metas.append({
+                "doc_id": filename,
+                "text": ch,
+                "source_type": source_type,
+                "metadata": metadata
+            })
+        embeddings = embed_texts(chunks)
+        add_vectors_to_index(embeddings, metas)
+        return {"doc_id": filename, "chunks": len(chunks)}
+
+    def summarize(self, doc_id: Optional[str] = None, top_k: int = 4) -> str:
+        # If doc_id provided, collect chunks for that doc; else use top_k global fragments
+        fragments = []
+        if doc_id:
+            for meta in vector_metadata.values():
+                if meta.get("doc_id") == doc_id:
+                    fragments.append(meta["text"])
+            if not fragments:
+                raise ValueError("Document not found in index.")
+            # concatenate and summarize
+            text = " ".join(fragments)
+            # summarizer expects limited length; we may chunk
+            summary = _summarize_long_text(text)
+            return summary
+        else:
+            # take top segments by some heuristic (here just first top_k entries)
+            for i in list(vector_metadata.keys())[:top_k]:
+                fragments.append(vector_metadata[i]["text"])
+            text = " ".join(fragments)
+            return _summarize_long_text(text)
+
+    def answer_question(self, question: str, top_k: int = 4) -> Dict[str, Any]:
+        # semantic search for context
+        hits = semantic_search(question, top_k=top_k)
+        context = " ".join([h["meta"]["text"] for h in hits])
+        if not context.strip():
+            return {"answer": "", "score": 0.0, "context": context, "evidence": []}
+        qa_input = {
+            "question": question,
+            "context": context
+        }
+        try:
+            out = qa_pipeline(qa_input)
+            return {"answer": out.get("answer", ""), "score": float(out.get("score", 0.0)), "context": context, "evidence": hits}
+        except Exception as e:
+            return {"answer": "", "score": 0.0, "error": str(e), "context": context, "evidence": hits}
+
+    def extract_entities(self, doc_id: str) -> Dict[str, Any]:
+        # Placeholder: in production use fine-tuned NER model (spaCy or HF NER)
+        # Here we return simple regex extractions for dates, amounts, emails as a demo
+        texts = [m["text"] for m in vector_metadata.values() if m["doc_id"] == doc_id]
+        combined = " ".join(texts)
+        emails = re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', combined)
+        dates = re.findall(r'\b(?:\d{1,2}[\/\-\.\s]\d{1,2}[\/\-\.\s]\d{2,4})\b', combined)
+        amounts = re.findall(r'\b(?:Rs\.?|INR|USD|\$)\s?\d[\d,\.]*\b', combined)
+        return {"emails": list(set(emails)), "dates": list(set(dates)), "amounts": list(set(amounts))}
+
+# helper summarization function for longer text
+def _summarize_long_text(text: str, max_chunk_chars: int = 1000) -> str:
+    # chunk into safe sizes for summarizer, then combine
+    parts = []
+    for start in range(0, len(text), max_chunk_chars):
+        part = text[start:start+max_chunk_chars]
+        if len(part.strip()) == 0:
+            continue
+        try:
+            out = summarizer(part, max_length=130, min_length=30, do_sample=False)
+            parts.append(out[0]["summary_text"])
+        except Exception:
+            # fallback: truncate
+            parts.append(part[:300])
+    # if multiple part summaries, join and optionally compress again
+    joined = " ".join(parts)
+    if len(joined) > 1000:
+        try:
+            out = summarizer(joined, max_length=200, min_length=50, do_sample=False)
+            return out[0]["summary_text"]
+        except Exception:
+            return joined[:1000]
+    return joined
+
+# instantiate agent
+agent = DocuMindAgent()
+
+# ---------------------------
+# FastAPI app and endpoints
+# ---------------------------
+app = FastAPI(title="docuMind - Enterprise Document Intelligence Agent (Prototype)")
+
+class IngestResponse(BaseModel):
+    doc_id: str
+    chunks: int
+
+class QARequest(BaseModel):
+    question: str
+    top_k: Optional[int] = 4
+
+class SummarizeRequest(BaseModel):
+    doc_id: Optional[str] = None
+    top_k: Optional[int] = 4
+
+@app.post("/ingest", response_model=IngestResponse)
+async def ingest_file(file: UploadFile = File(...), metadata: Optional[str] = None):
+    # save the file temporarily
+    file_id = f"{uuid.uuid4().hex}_{file.filename}"
+    path = os.path.join(DATA_DIR, file_id)
+    contents = await file.read()
+    with open(path, "wb") as f:
+        f.write(contents)
+
+    # try to extract text: if PDF or image, use OCR fallback
+    text = read_text_from_file(path)
+    if not text.strip():
+        # attempt OCR if it's an image/pdf
+        try:
+            text = run_ocr_on_image_bytes(contents)
+        except Exception:
+            text = ""
+
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Unable to extract text from uploaded file.")
+
+    text = normalize_text(text)
+    ingest_result = agent.ingest_document(filename=file_id, raw_text=text, source_type=file.content_type or "file", metadata={"original_filename": file.filename, "meta": metadata})
+    return JSONResponse(content={"doc_id": ingest_result["doc_id"], "chunks": ingest_result["chunks"]})
+
+@app.post("/summarize")
+async def summarize(req: SummarizeRequest):
+    try:
+        summary = agent.summarize(doc_id=req.doc_id, top_k=req.top_k)
+        return {"summary": summary}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+@app.post("/qa")
+async def qa(req: QARequest):
+    out = agent.answer_question(req.question, top_k=req.top_k)
+    return out
+
+@app.get("/search")
+async def search(q: str, top_k: int = 4):
+    hits = semantic_search(q, top_k=top_k)
+    return {"query": q, "results": hits}
+
+@app.get("/extract_entities/{doc_id}")
+async def extract_entities(doc_id: str):
+    res = agent.extract_entities(doc_id)
+    return res
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "indexed_vectors": index.ntotal}
